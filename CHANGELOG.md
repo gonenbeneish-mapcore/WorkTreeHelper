@@ -2,9 +2,8 @@
 
 ## v1.12.0
 
-- **Several repositories**: add them in Options and drag them into order; the window lists each one's
-  worktrees in that order, with a line between them.
-- A long error wraps, and scrolls past a few lines, instead of stretching the window.
+- **Several repositories**: add them in Options and drag them into order.
+- Long errors wrap instead of stretching the window.
 
 ## v1.11.7
 
