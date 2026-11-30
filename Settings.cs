@@ -10,7 +10,7 @@ public sealed class Settings
 
     /// <summary>
     /// The repositories the window lists, in the order it lists them: each one's worktrees
-    /// together, under its name.
+    /// together, with a line between one repository and the next.
     /// </summary>
     public List<string> Repositories
     {

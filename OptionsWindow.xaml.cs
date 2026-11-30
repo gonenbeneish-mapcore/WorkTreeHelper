@@ -189,9 +189,6 @@ public partial class OptionsWindow : Window
     private Point? _pressedAt;
     private RepositoryEntry? _pressed;
 
-    /// <summary>The order the list had when a drag began, to tell whether it changed.</summary>
-    private RepositoryEntry[]? _orderBeforeDrag;
-
     /// <summary>The repository a point in the list is over, and its row.</summary>
     private RepositoryEntry? RepositoryAt(DependencyObject? source)
         => ItemsControl.ContainerFromElement(RepoList, source) is ListBoxItem { DataContext: RepositoryEntry entry } ? entry : null;
@@ -227,17 +224,19 @@ public partial class OptionsWindow : Window
         _pressed = null;
         _pressedAt = null;
         RepoList.SelectedItem = dragged;
-        _orderBeforeDrag = [.. _owner.Repositories];
+        RepositoryEntry[] before = [.. _owner.Repositories];
+        var result = DragDropEffects.None;
         try
         {
             // Returns once it is let go, wherever that is.
-            DragDrop.DoDragDrop(RepoList, new DataObject(typeof(RepositoryEntry), dragged), DragDropEffects.Move);
+            result = DragDrop.DoDragDrop(RepoList, new DataObject(typeof(RepositoryEntry), dragged), DragDropEffects.Move);
         }
         finally
         {
-            var changed = !_orderBeforeDrag.SequenceEqual(_owner.Repositories);
-            _orderBeforeDrag = null;
-            if (changed) _owner.RepositoriesReordered();
+            // Escape, or let go anywhere but the list: everything goes back where it was.
+            if (result != DragDropEffects.Move)
+                for (var i = 0; i < before.Length; i++) _owner.MoveRepositoryTo(before[i], i);
+            if (!before.SequenceEqual(_owner.Repositories)) _owner.RepositoriesReordered();
             Select(dragged);
         }
     }
@@ -277,7 +276,13 @@ public partial class OptionsWindow : Window
     private async void RepoList_Drop(object sender, DragEventArgs e)
     {
         e.Handled = true;
-        // A repository dragged within the list is already where it was let go.
+        // A repository dragged within the list is already where it was let go; saying Move is
+        // what tells the drag it landed, rather than being let go somewhere else.
+        if (e.Data.GetDataPresent(typeof(RepositoryEntry)))
+        {
+            e.Effects = DragDropEffects.Move;
+            return;
+        }
         if (e.Data.GetData(DataFormats.FileDrop) is not string[] { Length: > 0 } paths) return;
         foreach (var path in paths)
         {

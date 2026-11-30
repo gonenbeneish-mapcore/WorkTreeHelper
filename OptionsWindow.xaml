@@ -31,7 +31,7 @@
     <StackPanel Margin="20,16,20,18">
 
         <!-- The repositories, which are chosen here and nowhere else. The window lists each
-             one's worktrees in this order, under its name.
+             one's worktrees in this order, with a line between one and the next.
 
              Browse is the usual way to add one; typing is for the one thing a folder picker
              cannot do, since it resolves symbolic links and junctions and can only ever hand

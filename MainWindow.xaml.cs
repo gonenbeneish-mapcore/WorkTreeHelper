@@ -115,15 +115,30 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     }
     public bool HasGitHubProblem => GitHubProblem is not null;
 
-    /// <summary>When GitHub last answered, which is how old the marks on the rows are.</summary>
-    private DateTime? _gitHubAnsweredAt;
+    /// <summary>
+    /// When GitHub last answered for each repository, by its path in the list: how old the marks
+    /// on its rows are. Kept apart, since one can answer while another does not.
+    /// </summary>
+    private readonly Dictionary<string, DateTime> _gitHubAnsweredAt = new(StringComparer.OrdinalIgnoreCase);
 
-    public string GitHubProblemTooltip => GitHubProblem is not { } problem ? "" :
-        $"Pull requests could not be checked: {problem}.\n" +
-        (_gitHubAnsweredAt is { } at
-            ? $"The marks shown are from {at:HH:mm}."
-            : "No pull requests are shown until it answers.") +
-        "\nClick to try again.";
+    /// <summary>The repository <see cref="GitHubProblem"/> is about, by its path in the list.</summary>
+    private string? _gitHubProblemRepository;
+
+    public string GitHubProblemTooltip
+    {
+        get
+        {
+            if (GitHubProblem is not { } problem) return "";
+            var repository = _gitHubProblemRepository ?? "";
+            // Which one, where there is more than one it could be.
+            var forWhich = Repositories.Count > 1 ? $" for {RepositoryEntry.NameOf(repository)}" : "";
+            return $"Pull requests{forWhich} could not be checked: {problem}.\n" +
+                (_gitHubAnsweredAt.TryGetValue(repository, out var at)
+                    ? $"The marks shown are from {at:HH:mm}."
+                    : "No pull requests are shown until it answers.") +
+                "\nClick to try again.";
+        }
+    }
 
     /// <summary>
     /// What the caption button reads. The version is written on it rather than left to the
@@ -697,13 +712,12 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             UpdateHeldColumns();
         };
 
-        // Filled before it is watched: reading the list back is not a change to save.
+        // Saved by whatever changes it, not from here: a drag changes it at every row it
+        // crosses, and is written once, when it is let go.
         foreach (var path in _settings.Repositories.Where(p => !string.IsNullOrWhiteSpace(p)))
             Repositories.Add(new RepositoryEntry(path));
         Repositories.CollectionChanged += (_, _) =>
         {
-            _settings.Repositories = Repositories.Select(r => r.Path).ToList();
-            _settings.Save();
             OnPropertyChanged(nameof(HasRepo));
             OnPropertyChanged(nameof(WindowTitle));
         };
@@ -1031,9 +1045,33 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     /// </returns>
     public async Task<RepositoryEntry?> AddRepositoryAsync(string input)
     {
+        RepositoryEntry? entry;
+        bool isNew;
+        // One at a time, so a folder dropped while Browse is still looking cannot slip past the
+        // checks for the same repository. Held only until it is on the list: from then on the
+        // checks see it, and the next one need not wait for this one's worktrees to be read.
+        await _adding.WaitAsync();
+        try
+        {
+            (entry, isNew) = await FindOrAddRepositoryAsync(input);
+        }
+        finally
+        {
+            _adding.Release();
+        }
+
+        if (isNew) await RefreshAsync($"Added {entry!.Name}");
+        return entry;
+    }
+
+    private readonly SemaphoreSlim _adding = new(1, 1);
+
+    /// <summary>The checks <see cref="AddRepositoryAsync"/> makes, and the adding itself.</summary>
+    private async Task<(RepositoryEntry? Entry, bool IsNew)> FindOrAddRepositoryAsync(string input)
+    {
         // Typed or pasted text: Explorer's "Copy as path" wraps the path in quotes.
         var folder = input.Trim().Trim('"');
-        if (folder.Length == 0) return null;
+        if (folder.Length == 0) return (null, false);
         try
         {
             // GetFullPath normalises without following links, so a path the user gave
@@ -1043,12 +1081,12 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         catch (Exception ex)
         {
             Fail($"Not a usable path: {ex.Message}");
-            return null;
+            return (null, false);
         }
         if (!Directory.Exists(folder))
         {
             Fail($"No such folder: {folder}");
-            return null;
+            return (null, false);
         }
 
         // The browser always hands back link targets. When that target is just another name
@@ -1057,69 +1095,68 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         if (Repositories.FirstOrDefault(r => LinkPaths.SameFolder(r.Path, folder)) is { } listed)
         {
             Report($"{listed.Name} is already listed");
-            return listed;
+            return (listed, false);
         }
 
-        IReadOnlyList<Worktree> worktrees;
+        RepositoryEntry? owner;
         try
         {
             if (!await GitService.IsGitRepoAsync(folder))
             {
                 Fail($"Not a git repository: {folder}");
-                return null;
+                return (null, false);
             }
-            worktrees = await GitService.ListWorktreesAsync(folder);
+            var worktrees = await GitService.ListWorktreesAsync(folder);
+            owner = await RepositoryHoldingAsync(worktrees);
         }
         catch (GitNotFoundException ex)
         {
             Fail(ex.Message);
-            return null;
+            return (null, false);
         }
         catch (Exception ex)
         {
             Fail($"git error: {ex.Message}");
-            return null;
+            return (null, false);
         }
 
         // Another worktree of a repository already listed - or a folder inside one - would
         // list the same rows twice.
-        if (RepositoryHolding(worktrees) is { } owner)
+        if (owner is not null)
         {
             Report($"{RepositoryEntry.NameOf(folder)} is part of {owner.Name}, which is already listed");
-            return owner;
+            return (owner, false);
         }
 
         var added = new RepositoryEntry(folder);
         Repositories.Add(added);
-        Report($"Added {added.Name}");
-        await RefreshAsync();
-        return added;
+        SaveRepositories();
+        return (added, true);
     }
 
-    /// <summary>The listed repository one of these worktrees is already shown under, if any.</summary>
-    private RepositoryEntry? RepositoryHolding(IReadOnlyList<Worktree> worktrees)
+    /// <summary>
+    /// The listed repository that already has one of these worktrees, if any. Each is asked
+    /// afresh rather than judged by the rows on screen, which are not there yet while the first
+    /// refresh is out, and never are for a repository that could not be read.
+    /// </summary>
+    private async Task<RepositoryEntry?> RepositoryHoldingAsync(IReadOnlyList<Worktree> worktrees)
     {
-        foreach (var row in Worktrees)
-        {
-            if (!worktrees.Any(w => SamePath(w, row))) continue;
-            if (Repositories.FirstOrDefault(r => string.Equals(r.Path, row.Repository, StringComparison.OrdinalIgnoreCase)) is { } owner)
-                return owner;
-        }
-        return null;
+        var listings = await Task.WhenAll(Repositories.ToList().Select(r => ListAsync(r, CancellationToken.None)));
+        return listings.FirstOrDefault(l => l.Worktrees.Any(w => worktrees.Any(n => SamePath(n, w))))?.Repository;
     }
 
     /// <summary>Takes a repository off the list. Nothing on disk is touched.</summary>
     public void RemoveRepository(RepositoryEntry repository)
     {
         if (!Repositories.Remove(repository)) return;
-        Report($"Removed {repository.Name} from the list");
-        _ = RefreshAsync();
+        SaveRepositories();
+        _ = RefreshAsync($"Removed {repository.Name} from the list");
     }
 
     /// <summary>
-    /// Puts a repository at another place in the list, which is saved at once. Its worktrees
-    /// follow it once <see cref="RepositoriesReordered"/> is called: a drag moves it many
-    /// times on its way, and the list behind is put in order once, when it is let go.
+    /// Puts a repository at another place in the list. Neither saved nor shown yet: a drag
+    /// moves it many times on its way, and <see cref="RepositoriesReordered"/> saves the order
+    /// and puts the worktrees in it once, when it is let go.
     /// </summary>
     public void MoveRepositoryTo(RepositoryEntry repository, int to)
     {
@@ -1128,8 +1165,19 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         Repositories.Move(from, to);
     }
 
-    /// <summary>The repositories are in a new order: their worktrees are listed in it.</summary>
-    public void RepositoriesReordered() => _ = RefreshAsync();
+    /// <summary>The repositories are in a new order: it is saved, and their worktrees listed in it.</summary>
+    public void RepositoriesReordered()
+    {
+        SaveRepositories();
+        _ = RefreshAsync();
+    }
+
+    /// <summary>Writes the list down. Each change to it says when, so a drag writes it once.</summary>
+    private void SaveRepositories()
+    {
+        _settings.Repositories = Repositories.Select(r => r.Path).ToList();
+        _settings.Save();
+    }
 
     private void Refresh_Click(object sender, RoutedEventArgs e)
     {
@@ -1159,7 +1207,12 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         }
     }
 
-    private async Task RefreshAsync()
+    /// <param name="done">
+    /// What to say once the list is read, for a change that asked for this refresh: said then
+    /// rather than before, where "Reading worktrees" took its place at once. Not said over a
+    /// repository that could not be read, which is the thing to say then.
+    /// </param>
+    private async Task RefreshAsync(string? done = null)
     {
         var cts = new CancellationTokenSource();
         Interlocked.Exchange(ref _refreshCts, cts)?.Cancel();
@@ -1168,10 +1221,12 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             var repositories = Repositories.ToList();
             if (repositories.Count == 0)
             {
-                // The last one was taken off the list: so are its rows.
+                // The last one was taken off the list: so are its rows, and what it said.
                 Worktrees.Clear();
                 HasWorktrees = false;
                 _tray?.SetTooltip(AppTooltip);
+                Rest("");
+                if (done is not null) Report(done);
                 if (IsListReady) AutoSize();
                 else ShowList();
                 return;
@@ -1193,6 +1248,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             else if (problems.Count > 0)
                 Fail(problems.Count == 1 ? $"{problems[0].Repository.Name} could not be read" : $"{problems.Count} repositories could not be read",
                     string.Join("\n", problems.Select(p => $"{p.Repository.Name}: {p.Problem}")));
+            else if (done is not null)
+                Report(done);
 
             var count = $"{Worktrees.Count} worktree{(Worktrees.Count == 1 ? "" : "s")}";
             _tray?.SetTooltip(repositories.Count == 1
@@ -1858,6 +1915,10 @@ public partial class MainWindow : Window, INotifyPropertyChanged
                 // time answering.
                 var targets = Worktrees.ToList();
                 var androidProject = AndroidProjectPath;
+                // VS Code and Git Extensions are known by the folder's name alone, which two
+                // repositories' worktrees can share: such a window could be either row's, so
+                // neither is marked by it. Visual Studio and Android Studio give the whole path.
+                var shared = Worktree.SharedNames(targets);
                 var flags = await Task.Run(() =>
                 {
                     var codeNames = VsCodeWindows.OpenFolderNames();
@@ -1866,8 +1927,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
                     var android = AndroidStudioWindows.OpenProjects();
                     return (studioComplete, targets
                         .Select(w => (
-                            Code: codeNames.Contains(w.Name),
-                            GitExtensions: gitExtensionsNames.Contains(w.Name),
+                            Code: !shared.Contains(w.Name) && codeNames.Contains(w.Name),
+                            GitExtensions: !shared.Contains(w.Name) && gitExtensionsNames.Contains(w.Name),
                             Solution: studio.Any(i => i.Holds(w.Path) && i.Mode == VisualStudioMode.Solution),
                             Folder: studio.Any(i => i.Holds(w.Path) && i.Mode == VisualStudioMode.Folder),
                             Android: w.HasAndroidStudio && android.Any(p => LinkPaths.SameFolder(p.Folder, Launcher.AndroidProjectIn(w.Path, androidProject)))))
@@ -1920,15 +1981,22 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
         // Nothing found where GitHub could not be asked, which leaves those buttons as they were
         // rather than taking them all away until it can, and says why in the caption.
-        string? problem = null;
+        string? problem = null, problemRepository = null;
         var answered = new List<(Worktree Worktree, PullRequestsByBranch Found)>();
         for (var i = 0; i < byRepository.Count; i++)
         {
-            if (lookups[i].Found is { } found) answered.AddRange(byRepository[i].Select(w => (w, found)));
-            else problem ??= lookups[i].Problem;
+            if (lookups[i].Found is { } found)
+            {
+                answered.AddRange(byRepository[i].Select(w => (w, found)));
+                _gitHubAnsweredAt[byRepository[i].Key] = DateTime.Now;
+            }
+            else if (problem is null && lookups[i].Problem is { } why)
+                (problem, problemRepository) = (why, byRepository[i].Key);
         }
-        if (answered.Count > 0) _gitHubAnsweredAt = DateTime.Now;
+        _gitHubProblemRepository = problemRepository;
         GitHubProblem = problem;
+        // The same words can now be about another repository, or one that has since answered.
+        OnPropertyChanged(nameof(GitHubProblemTooltip));
 
         // A finished request counts only while the worktree holds nothing it did not: the branch
         // may have gone on to more work, or been reused under the same name. Asked of git rather
@@ -2449,11 +2517,20 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         if ((sender as Button)?.Tag is string folder) OpenVsCode(folder);
     }
 
+    /// <summary>
+    /// Whether another row's folder has the same name as this one, so a window that names only
+    /// the folder could be the other row's. See <see cref="Worktree.SharedNames"/>.
+    /// </summary>
+    private bool NameIsShared(string folder)
+        => Worktree.SharedNames(Worktrees).Contains(VsCodeWindows.LeafName(folder));
+
     private void OpenVsCode(string folder)
     {
         try
         {
-            if (VsCodeWindows.TryFocus(folder))
+            // A name two rows share could focus the other row's window. VS Code is asked
+            // instead, and it brings forward a window already open on this very folder itself.
+            if (!NameIsShared(folder) && VsCodeWindows.TryFocus(folder))
             {
                 Report($"Focused VS Code: {folder}");
                 return;
@@ -2568,7 +2645,9 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
     /// <summary>VS Code puts a window up within seconds.</summary>
     private Task WatchForVsCodeWindowAsync(string folder)
-        => WatchForWindowAsync(folder, w => w.IsOpenInVsCode, attempts: 15, TimeSpan.FromSeconds(1));
+        // Nothing to watch for where the name is shared: such a row is not marked by it.
+        => NameIsShared(folder) ? Task.CompletedTask
+            : WatchForWindowAsync(folder, w => w.IsOpenInVsCode, attempts: 15, TimeSpan.FromSeconds(1));
 
     /// <summary>
     /// The Visual Studio script generates the solution before the IDE appears, which takes
@@ -2767,7 +2846,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     {
         try
         {
-            if (GitExtensionsWindows.TryFocus(folder))
+            // Not by a name two rows share, which could bring back the other row's window.
+            if (!NameIsShared(folder) && GitExtensionsWindows.TryFocus(folder))
             {
                 Report($"Focused Git Extensions: {folder}");
                 return;
@@ -2786,7 +2866,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
     /// <summary>Git Extensions puts its window up in a few seconds, and names the worktree in it once loaded.</summary>
     private Task WatchForGitExtensionsWindowAsync(string folder)
-        => WatchForWindowAsync(folder, w => w.IsOpenInGitExtensions, attempts: 15, TimeSpan.FromSeconds(1));
+        => NameIsShared(folder) ? Task.CompletedTask
+            : WatchForWindowAsync(folder, w => w.IsOpenInGitExtensions, attempts: 15, TimeSpan.FromSeconds(1));
 
     private void OpenAndroidStudio_Click(object sender, RoutedEventArgs e)
     {

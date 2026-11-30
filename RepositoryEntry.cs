@@ -6,7 +6,7 @@ public sealed class RepositoryEntry(string path)
     /// <summary>The folder as chosen, which may be through a symbolic link: it is kept that way.</summary>
     public string Path { get; } = path;
 
-    /// <summary>The folder's own name, which heads its worktrees in the window.</summary>
+    /// <summary>The folder's own name, which Options shows it by and messages call it.</summary>
     public string Name => NameOf(Path);
 
     public static string NameOf(string path)

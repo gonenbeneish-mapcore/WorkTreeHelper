@@ -34,6 +34,18 @@ public sealed class Worktree : INotifyPropertyChanged
     }
 
     /// <summary>
+    /// The folder names more than one of these rows go by: worktrees of different repositories
+    /// can share one. VS Code and Git Extensions name only the folder in their windows' titles,
+    /// so a window with one of these names could belong to either row, and is not taken as
+    /// either's.
+    /// </summary>
+    public static HashSet<string> SharedNames(IEnumerable<Worktree> rows)
+        => rows.GroupBy(w => w.Name, StringComparer.OrdinalIgnoreCase)
+            .Where(g => g.Count() > 1)
+            .Select(g => g.Key)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
     /// True when git reports for <paramref name="other"/> exactly what this row already
     /// shows, so the row on screen can stay and keep the markers it has been given.
     /// </summary>

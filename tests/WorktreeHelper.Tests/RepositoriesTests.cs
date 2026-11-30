@@ -107,6 +107,25 @@ public class RepositoryListingTests
     }
 
     [Fact]
+    public void Folder_names_two_repositories_share_are_told_apart_from_their_own()
+    {
+        var all = RepositoryListing.Combine([
+            Listing(@"D:\git\rubber-duck", @"D:\git\rubber-duck", @"D:\git\rubber-duck.worktrees\duck-bath"),
+            Listing(@"D:\git\paper-boat", @"D:\git\paper-boat", @"D:\git\paper-boat.worktrees\Duck-Bath"),
+        ]);
+
+        var shared = Worktree.SharedNames(all);
+
+        Assert.Equal(["duck-bath"], shared.Select(n => n.ToLowerInvariant()));
+        Assert.Contains("DUCK-BATH", shared);       // whatever the case, as Windows names folders
+        Assert.DoesNotContain("rubber-duck", shared);
+    }
+
+    [Fact]
+    public void One_repository_shares_no_names()
+        => Assert.Empty(Worktree.SharedNames(RepositoryListing.Combine([Listing(@"D:\git\a", @"D:\git\a", @"D:\git\a2")])));
+
+    [Fact]
     public void A_drive_root_is_named_by_its_path()
         => Assert.Equal(@"D:\", new RepositoryEntry(@"D:\").Name);
 }
