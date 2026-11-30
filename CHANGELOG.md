@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.12.0
+
+- **Several repositories**: add them in Options and drag them into order; the window lists each one's
+  worktrees in that order, with a line between them.
+- A long error wraps, and scrolls past a few lines, instead of stretching the window.
+
 ## v1.11.7
 
 - With a second Visual Studio not allowed, the **Visual Studio button** generates the solution and

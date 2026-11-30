@@ -656,6 +656,14 @@
             <ItemsControl ItemsSource="{Binding Worktrees}">
                 <ItemsControl.ItemTemplate>
                     <DataTemplate DataType="{x:Type local:Worktree}">
+                        <StackPanel>
+                        <!-- Where one repository's worktrees end and the next one's begin: a hairline
+                             centred in the gap, outside the card so it is no part of the row to click.
+                             The card above leaves 2 under itself, so 4 more above the line makes 6 a
+                             side. Nothing above the first repository, so the list starts right under
+                             the title bar, as it does with one. -->
+                        <Border Height="1" Margin="4,4,4,6" Background="{DynamicResource ControlStrokeColorSecondaryBrush}"
+                                Visibility="{Binding StartsRepository, Converter={x:Static local:BoolToVisibilityConverter.Instance}}"/>
                         <Border Style="{StaticResource RowCard}"
                                 ContextMenu="{StaticResource RowMenu}"
                                 MouseLeftButtonDown="Row_MouseDown">
@@ -1047,6 +1055,7 @@
                                 </StackPanel>
                             </Grid>
                         </Border>
+                        </StackPanel>
                     </DataTemplate>
                 </ItemsControl.ItemTemplate>
             </ItemsControl>
@@ -1068,17 +1077,24 @@
                            FontSize="14" Margin="0,0,8,0" VerticalAlignment="Top"
                            Foreground="{DynamicResource SystemFillColorCriticalBrush}"/>
                 <!-- Read-only text box rather than a TextBlock so the message can be selected
-                     and copied, which is the first thing anyone does with an error. -->
-                <TextBox Grid.Column="1" Text="{Binding Error, Mode=OneWay}" IsReadOnly="True"
-                         Background="Transparent" BorderThickness="0" Padding="0"
-                         TextWrapping="Wrap" FontSize="12" IsTabStop="False"/>
+                     and copied, which is the first thing anyone does with an error.
+
+                     A long message wraps rather than widening the window: it may ask for a
+                     little more width than the rows, and no more (see WidthCap). Past a few
+                     lines it scrolls, so it cannot make the window tall either. -->
+                <local:WidthCap Grid.Column="1" MaxGrow="480">
+                    <TextBox Text="{Binding Error, Mode=OneWay}" IsReadOnly="True"
+                             Background="Transparent" BorderThickness="0" Padding="0"
+                             TextWrapping="Wrap" FontSize="12" IsTabStop="False"
+                             MaxHeight="96" VerticalScrollBarVisibility="Auto"/>
+                </local:WidthCap>
             </Grid>
         </Border>
 
         <!-- Empty state -->
         <TextBlock Grid.Row="2" HorizontalAlignment="Center" VerticalAlignment="Center" TextAlignment="Center"
                    Style="{StaticResource MutedText}" TextWrapping="Wrap" MaxWidth="420"
-                   Text="Choose a repository in Options (the gear above), or drop a folder here, to list its worktrees."
+                   Text="Add a repository in Options (the gear above), or drop a folder here, to list its worktrees."
                    Visibility="{Binding ShowEmptyHint, Converter={x:Static local:BoolToVisibilityConverter.Instance}}"/>
 
         <!-- What announces an update rather than waiting to be spotted: it arrives under
@@ -1129,7 +1145,7 @@
             <Border BorderThickness="2" BorderBrush="{DynamicResource AccentFillColorDefaultBrush}"/>
             <Border Padding="10,5" CornerRadius="6" HorizontalAlignment="Center" VerticalAlignment="Center"
                     Background="{DynamicResource AccentFillColorDefaultBrush}">
-                <TextBlock Text="Drop a folder to load its worktrees" FontSize="12"
+                <TextBlock Text="Drop a folder to add its repository" FontSize="12"
                            Foreground="{DynamicResource TextOnAccentFillColorPrimaryBrush}"/>
             </Border>
         </Grid>

@@ -167,7 +167,7 @@ public class SettingsUpgradeTests
 
     private static void AssertKeptFrom170(Settings settings)
     {
-        Assert.Equal(@"C:\git\mapcore", settings.LastRepoPath);
+        Assert.Equal([@"C:\git\mapcore"], settings.Repositories);
         Assert.True(settings.Pinned);
         Assert.True(settings.ShowInTaskbar);
         Assert.False(settings.AllowSecondVisualStudio);

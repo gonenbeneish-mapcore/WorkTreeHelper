@@ -1,11 +1,37 @@
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace WorktreeHelper;
 
 public sealed class Settings
 {
-    public string? LastRepoPath { get; set; }
+    private List<string> _repositories = [];
+
+    /// <summary>
+    /// The repositories the window lists, in the order it lists them: each one's worktrees
+    /// together, under its name.
+    /// </summary>
+    public List<string> Repositories
+    {
+        get => _repositories;
+        set => _repositories = value ?? [];
+    }
+
+    /// <summary>
+    /// The one repository a file from before there could be several names. Read into
+    /// <see cref="Repositories"/> and never written again, so the next save leaves only the list.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LastRepoPath
+    {
+        get => null;
+        set
+        {
+            if (!string.IsNullOrWhiteSpace(value) && _repositories.Count == 0) _repositories.Add(value);
+        }
+    }
+
     public bool Pinned { get; set; }
 
     /// <summary>
@@ -81,7 +107,7 @@ public sealed class Settings
     /// There was no settings file at all: the app has never run here. Not saved, since the
     /// save is what makes it untrue.
     /// </summary>
-    [System.Text.Json.Serialization.JsonIgnore]
+    [JsonIgnore]
     public bool IsNew { get; private init; }
 
     /// <summary>Where the user last left the window; null until they move it.</summary>

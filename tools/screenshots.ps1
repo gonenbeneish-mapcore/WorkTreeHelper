@@ -130,7 +130,7 @@ $repo = Join-Path (Resolve-Path $DemoRoot).Path "rubber-duck"
 $version = ([Diagnostics.FileVersionInfo]::GetVersionInfo($Exe).ProductVersion -split '\+')[0]
 $settings = Join-Path $root "demo\screenshot-settings.json"
 [IO.File]::WriteAllText($settings, (@{
-    LastRepoPath      = $repo
+    Repositories      = @($repo)
     AskedAboutTaskbar = $true        # no first-run question over the list
     LastSeenVersion   = $version     # and no what's-new
     AlignColumns      = $false       # the default layout

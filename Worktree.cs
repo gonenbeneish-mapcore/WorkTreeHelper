@@ -14,6 +14,25 @@ public sealed class Worktree : INotifyPropertyChanged
     public bool IsLocked { get; init; }
     public bool IsPrunable { get; init; }
 
+    /// <summary>The repository in the list this worktree was found through, as it is listed there.</summary>
+    public string Repository { get; set; } = "";
+
+    private bool _startsRepository;
+    /// <summary>
+    /// The first row of a repository after the first: it carries the line that separates its
+    /// repository from the one above. False everywhere else, including the very first row.
+    /// </summary>
+    public bool StartsRepository
+    {
+        get => _startsRepository;
+        set
+        {
+            if (_startsRepository == value) return;
+            _startsRepository = value;
+            Raise(nameof(StartsRepository));
+        }
+    }
+
     /// <summary>
     /// True when git reports for <paramref name="other"/> exactly what this row already
     /// shows, so the row on screen can stay and keep the markers it has been given.

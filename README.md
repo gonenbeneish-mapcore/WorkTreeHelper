@@ -20,7 +20,9 @@ commits not yet pushed or pulled. **A quiet row means nothing is waiting in it.*
 
 **Point it at your project.** The first run opens **Options** for you: press **Browse…** and
 pick the folder, or drag it onto the window. Any folder inside the project will do; it finds
-the rest by itself. It remembers, so this is a first-run thing.
+the rest by itself. It remembers, so this is a first-run thing. Working on more than one
+project? Add each of them: the window lists every project's worktrees in turn, with a line
+between one project and the next.
 
 **Open one.** The buttons at the right of each row, in order, each showing the icon of what it
 opens. An accent ring round VS Code, Git Extensions, Visual Studio or Android Studio means that
@@ -60,11 +62,11 @@ straight away.
 
 The gear in the title bar opens them; every change applies as you make it.
 
-![The Options window: the repository's path with Browse and Open, where the app lives, whether a second Visual Studio is allowed, which buttons the rows carry, and how they are laid out](docs/options.png)
+![The Options window: the list of repositories with Browse and Add, where the app lives, whether a second Visual Studio is allowed, which buttons the rows carry, and how they are laid out](docs/options.png)
 
 | Option | Choices |
 |---|---|
-| **Repository** | The one listed. **Browse…** for another, or type its path and press **Open** — the way to open one through a symbolic link. |
+| **Repositories** | The ones listed, in the order the window shows their worktrees. **Browse…** to add one, or type its path and press **Add** — the way to add one through a symbolic link; dropping a folder on the window or on the list adds it too. **Drag** one by its grip to put it elsewhere in the order (or **Alt+↑**/**Alt+↓**), and its **✕** takes it off the list without touching anything on disk. |
 | **Where it lives** | **System tray** (the default) or **Taskbar** — see above. |
 | **Start with Windows** | Off by default. On, Windows starts it as you sign in, the same as opening it yourself: in the tray or on the taskbar, whichever **Where it lives** says. It is an entry under your own `Run` key, so it needs no administrator, and Task Manager's **Startup apps** lists it as *Worktree Helper* and can turn it off, which this box then shows. Moved, the app takes the entry with it the next time it starts; a copy run with a settings file of its own (`WORKTREEHELPER_SETTINGS`) never takes it over that way, only by having its box ticked. |
 | **Visual Studio** | *Allow a second Visual Studio on the same worktree* (on by default): once the solution or the folder is open, the row offers the other one too. Off: it only offers to bring back the one that is open, and while nothing is, the button skips the menu and generates the solution and opens it — the row's right-click menu still offers the folder. |

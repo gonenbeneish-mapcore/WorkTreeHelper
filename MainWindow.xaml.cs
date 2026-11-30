@@ -29,20 +29,16 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
     public ObservableCollection<Worktree> Worktrees { get; } = new();
 
-    private string _repoPath = "";
-    public string RepoPath
-    {
-        get => _repoPath;
-        private set
-        {
-            if (!Set(ref _repoPath, value)) return;
-            OnPropertyChanged(nameof(HasRepo));
-        }
-    }
-    public bool HasRepo => RepoPath.Length > 0;
+    /// <summary>
+    /// The repositories listed, in the order the window shows their worktrees. Options adds to
+    /// it, takes from it and rearranges it, through the methods under "Repositories" below.
+    /// </summary>
+    public ObservableCollection<RepositoryEntry> Repositories { get; } = new();
 
-    /// <summary>The repository folder's own name, for the tray tooltip.</summary>
-    private string RepoName => Path.GetFileName(RepoPath.TrimEnd('\\', '/'));
+    public bool HasRepo => Repositories.Count > 0;
+
+    /// <summary>The repositories' own names, for the title and the tray tooltip.</summary>
+    private string RepoNames => string.Join(", ", Repositories.Select(r => r.Name));
 
     private bool _hasWorktrees;
     public bool HasWorktrees
@@ -273,10 +269,13 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     }
 
     /// <summary>Reports a failure: short in the title bar, in full in the bar under the list.</summary>
-    private void Fail(string message)
+    private void Fail(string message) => Fail(message, message);
+
+    /// <summary>A failure whose full account is longer than the title bar's line.</summary>
+    private void Fail(string status, string detail)
     {
-        Status = message;
-        Error = message;
+        Status = status;
+        Error = detail;
     }
 
     /// <summary>
@@ -291,7 +290,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     /// shows — including on the taskbar button, when that is switched on — so it carries the
     /// repository's name rather than its whole path.
     /// </summary>
-    public string WindowTitle => HasRepo ? $"{AppName}  —  {RepoName}" : AppName;
+    public string WindowTitle => HasRepo ? $"{AppName}  —  {RepoNames}" : AppName;
 
     /// <summary>
     /// What the close button promises, which depends on where the app is living: in the
@@ -623,9 +622,6 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             AutoSize();
     }
 
-    /// <summary>Opens a repository from a path typed in the options window.</summary>
-    public Task OpenRepositoryAsync(string path) => SetRepoAsync(path);
-
     private void Options_Click(object sender, RoutedEventArgs e) => ShowOptions();
 
     /// <summary>
@@ -701,6 +697,17 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             UpdateHeldColumns();
         };
 
+        // Filled before it is watched: reading the list back is not a change to save.
+        foreach (var path in _settings.Repositories.Where(p => !string.IsNullOrWhiteSpace(p)))
+            Repositories.Add(new RepositoryEntry(path));
+        Repositories.CollectionChanged += (_, _) =>
+        {
+            _settings.Repositories = Repositories.Select(r => r.Path).ToList();
+            _settings.Save();
+            OnPropertyChanged(nameof(HasRepo));
+            OnPropertyChanged(nameof(WindowTitle));
+        };
+
         IsPinned = _settings.Pinned;
         // Before the handle exists, which is the one place setting this costs nothing: WPF then
         // simply creates the window with the taskbar style it is going to keep.
@@ -746,14 +753,14 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
         Loaded += async (_, _) =>
         {
-            var last = _settings.LastRepoPath;
-            if (!string.IsNullOrEmpty(last) && Directory.Exists(last))
-                await SetRepoAsync(last);
+            // A repository whose folder has gone stays listed, and the bar under the list says
+            // so: it may be on a drive that is not plugged in just now.
+            if (HasRepo) await RefreshAsync();
 
-            // With no repository to show - a first run, or one whose folder has gone - the
-            // window starts with Options open, which is where one is chosen. Queued, so the
-            // window is on screen behind it first and the update check is not held up by it.
-            if (!HasRepo)
+            // With no repository to show - a first run, or every folder gone - the window starts
+            // with Options open, which is where one is chosen. Queued, so the window is on screen
+            // behind it first and the update check is not held up by it.
+            if (!Repositories.Any(r => Directory.Exists(r.Path)))
             {
                 // Nothing to wait for: the list is the hint that says to choose one.
                 ShowList();
@@ -992,37 +999,41 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         try { DragMove(); } catch (InvalidOperationException) { }
     }
 
+    // ---- Repositories -------------------------------------------------------
+    //
+    // Chosen in Options, which is where the list is kept: added to, taken from and put in
+    // order. Each change is saved and the window lists the worktrees again at once.
+
     /// <summary>
-    /// Asks for a folder and opens the repository it is in. Called from Options, which is
-    /// where a repository is chosen; the dialog belongs to whichever window asked, so it
-    /// opens over that one rather than behind it.
+    /// Asks for a folder and adds the repository it is in. The dialog belongs to whichever
+    /// window asked, so it opens over that one rather than behind it.
     /// </summary>
-    public void BrowseForRepository(Window owner)
+    /// <returns>The repository the folder turned out to be, new or already listed; null if none.</returns>
+    public async Task<RepositoryEntry?> BrowseForRepositoryAsync(Window owner)
     {
+        var start = Repositories.LastOrDefault()?.Path is { } last ? Path.GetDirectoryName(last.TrimEnd('\\', '/')) : null;
         var dlg = new OpenFolderDialog
         {
             Title = "Select a folder inside a git repository",
             Multiselect = false,
-            InitialDirectory = HasRepo ? RepoPath : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            InitialDirectory = start ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
         };
-        if (dlg.ShowDialog(owner) != true) return;
-
-        // The browser always hands back link targets. When that target is just another
-        // name for the folder already selected, keep the name the user picked instead of
-        // swapping D:\git\repo in for the C:\git\repo they chose.
-        if (HasRepo && LinkPaths.SameFolder(dlg.FolderName, RepoPath))
-        {
-            _ = RefreshAsync();
-            return;
-        }
-        _ = SetRepoAsync(dlg.FolderName);
+        if (dlg.ShowDialog(owner) != true) return null;
+        return await AddRepositoryAsync(dlg.FolderName);
     }
 
-    private async Task SetRepoAsync(string input)
+    /// <summary>
+    /// Adds the repository a typed, browsed or dropped folder is in, at the end of the list.
+    /// </summary>
+    /// <returns>
+    /// The repository the folder turned out to be: the new one, or the one already listed that
+    /// it belongs to. Null when it is not one, with the reason in the bar under the list.
+    /// </returns>
+    public async Task<RepositoryEntry?> AddRepositoryAsync(string input)
     {
         // Typed or pasted text: Explorer's "Copy as path" wraps the path in quotes.
         var folder = input.Trim().Trim('"');
-        if (folder.Length == 0) return;
+        if (folder.Length == 0) return null;
         try
         {
             // GetFullPath normalises without following links, so a path the user gave
@@ -1032,31 +1043,93 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         catch (Exception ex)
         {
             Fail($"Not a usable path: {ex.Message}");
-            return;
+            return null;
         }
         if (!Directory.Exists(folder))
         {
             Fail($"No such folder: {folder}");
-            return;
+            return null;
         }
+
+        // The browser always hands back link targets. When that target is just another name
+        // for a folder already listed, the list keeps the name the user picked, rather than
+        // gaining D:\git\repo beside the C:\git\repo they chose.
+        if (Repositories.FirstOrDefault(r => LinkPaths.SameFolder(r.Path, folder)) is { } listed)
+        {
+            Report($"{listed.Name} is already listed");
+            return listed;
+        }
+
+        IReadOnlyList<Worktree> worktrees;
         try
         {
             if (!await GitService.IsGitRepoAsync(folder))
             {
                 Fail($"Not a git repository: {folder}");
-                return;
+                return null;
             }
+            worktrees = await GitService.ListWorktreesAsync(folder);
         }
         catch (GitNotFoundException ex)
         {
             Fail(ex.Message);
-            return;
+            return null;
         }
-        RepoPath = folder;
-        _settings.LastRepoPath = folder;
-        _settings.Save();
+        catch (Exception ex)
+        {
+            Fail($"git error: {ex.Message}");
+            return null;
+        }
+
+        // Another worktree of a repository already listed - or a folder inside one - would
+        // list the same rows twice.
+        if (RepositoryHolding(worktrees) is { } owner)
+        {
+            Report($"{RepositoryEntry.NameOf(folder)} is part of {owner.Name}, which is already listed");
+            return owner;
+        }
+
+        var added = new RepositoryEntry(folder);
+        Repositories.Add(added);
+        Report($"Added {added.Name}");
         await RefreshAsync();
+        return added;
     }
+
+    /// <summary>The listed repository one of these worktrees is already shown under, if any.</summary>
+    private RepositoryEntry? RepositoryHolding(IReadOnlyList<Worktree> worktrees)
+    {
+        foreach (var row in Worktrees)
+        {
+            if (!worktrees.Any(w => SamePath(w, row))) continue;
+            if (Repositories.FirstOrDefault(r => string.Equals(r.Path, row.Repository, StringComparison.OrdinalIgnoreCase)) is { } owner)
+                return owner;
+        }
+        return null;
+    }
+
+    /// <summary>Takes a repository off the list. Nothing on disk is touched.</summary>
+    public void RemoveRepository(RepositoryEntry repository)
+    {
+        if (!Repositories.Remove(repository)) return;
+        Report($"Removed {repository.Name} from the list");
+        _ = RefreshAsync();
+    }
+
+    /// <summary>
+    /// Puts a repository at another place in the list, which is saved at once. Its worktrees
+    /// follow it once <see cref="RepositoriesReordered"/> is called: a drag moves it many
+    /// times on its way, and the list behind is put in order once, when it is let go.
+    /// </summary>
+    public void MoveRepositoryTo(RepositoryEntry repository, int to)
+    {
+        var from = Repositories.IndexOf(repository);
+        if (from < 0 || from == to || to < 0 || to >= Repositories.Count) return;
+        Repositories.Move(from, to);
+    }
+
+    /// <summary>The repositories are in a new order: their worktrees are listed in it.</summary>
+    public void RepositoriesReordered() => _ = RefreshAsync();
 
     private void Refresh_Click(object sender, RoutedEventArgs e)
     {
@@ -1068,25 +1141,63 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         _ = RefreshAsync();
     }
 
-    private async Task RefreshAsync()
+    private static async Task<RepositoryListing> ListAsync(RepositoryEntry repository, CancellationToken ct)
     {
-        if (!HasRepo) return;
-
-        var cts = new CancellationTokenSource();
-        Interlocked.Exchange(ref _refreshCts, cts)?.Cancel();
-        Report("Reading worktrees…");
         try
         {
-            var list = await GitService.ListWorktreesAsync(RepoPath, cts.Token);
+            return new(repository, await GitService.ListWorktreesAsync(repository.Path, ct), null);
+        }
+        // Not this repository's doing, and the same for every one: the whole refresh fails.
+        catch (GitNotFoundException) { throw; }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            var problem = ex is DirectoryNotFoundException || !Directory.Exists(repository.Path)
+                ? $"No such folder: {repository.Path}"
+                : $"git error: {ex.Message}";
+            return new(repository, [], problem);
+        }
+    }
+
+    private async Task RefreshAsync()
+    {
+        var cts = new CancellationTokenSource();
+        Interlocked.Exchange(ref _refreshCts, cts)?.Cancel();
+        try
+        {
+            var repositories = Repositories.ToList();
+            if (repositories.Count == 0)
+            {
+                // The last one was taken off the list: so are its rows.
+                Worktrees.Clear();
+                HasWorktrees = false;
+                _tray?.SetTooltip(AppTooltip);
+                if (IsListReady) AutoSize();
+                else ShowList();
+                return;
+            }
+
+            Report("Reading worktrees…");
+            // Side by side, so a slow repository holds up only itself.
+            var listings = await Task.WhenAll(repositories.Select(r => ListAsync(r, cts.Token)));
             if (cts.IsCancellationRequested) return;
 
-            MergeWorktrees(list);
+            MergeWorktrees(RepositoryListing.Combine(listings));
             HasWorktrees = Worktrees.Count > 0;
             if (!IsListReady) _ = ShowListAnywayAsync();
             // Settles on the app's own name and version, which is what the caption rests on.
             Rest("");
+            var problems = listings.Where(l => l.Problem is not null).ToList();
+            if (problems.Count == 1 && repositories.Count == 1)
+                Fail(problems[0].Problem!);
+            else if (problems.Count > 0)
+                Fail(problems.Count == 1 ? $"{problems[0].Repository.Name} could not be read" : $"{problems.Count} repositories could not be read",
+                    string.Join("\n", problems.Select(p => $"{p.Repository.Name}: {p.Problem}")));
+
             var count = $"{Worktrees.Count} worktree{(Worktrees.Count == 1 ? "" : "s")}";
-            _tray?.SetTooltip($"{AppTooltip} — {RepoName}: {count}");
+            _tray?.SetTooltip(repositories.Count == 1
+                ? $"{AppTooltip} — {RepoNames}: {count}"
+                : $"{AppTooltip} — {count} in {repositories.Count} repositories");
             await UpdateLaunchersAsync();
             await UpdatePullRequestsAsync(cts.Token);
             AutoSize();
@@ -1143,6 +1254,9 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
             if (existing >= 0 && Worktrees[existing].Matches(incoming))
             {
+                // Where it sits among the repositories can change when nothing in it has.
+                Worktrees[existing].Repository = incoming.Repository;
+                Worktrees[existing].StartsRepository = incoming.StartsRepository;
                 if (existing != i) Worktrees.Move(existing, i);
                 continue;
             }
@@ -1640,6 +1754,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         if (at <= 0) at = 1;
         foreach (var wt in Worktrees)
         {
+            // A line between one repository's worktrees and the next, as in the window.
+            if (wt.StartsRepository) menu.Items.Insert(at++, new Separator { Tag = TrayWorktreeMarker.Instance });
             var item = new MenuItem
             {
                 Header = wt.DisplayBranch.Length > 0 ? $"{wt.Name}  —  {wt.DisplayBranch}" : wt.Name,
@@ -1795,31 +1911,38 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             return;
         }
 
-        // Nothing found when GitHub could not be asked, which leaves the buttons as they were
-        // rather than taking them all away until it can, and says why in the caption.
-        var lookup = await PullRequests.ByBranchAsync(RepoPath, targets.Select(w => w.Branch).Distinct().ToList(), ct);
+        // One query per repository, all at once: each has its own remote, and a branch name
+        // means nothing outside the repository it is in.
+        var byRepository = targets.GroupBy(w => w.Repository, StringComparer.OrdinalIgnoreCase).ToList();
+        var lookups = await Task.WhenAll(byRepository.Select(group =>
+            PullRequests.ByBranchAsync(group.Key, group.Select(w => w.Branch).Distinct().ToList(), ct)));
         if (ct.IsCancellationRequested) return;
-        if (lookup.Found is not { } found)
+
+        // Nothing found where GitHub could not be asked, which leaves those buttons as they were
+        // rather than taking them all away until it can, and says why in the caption.
+        string? problem = null;
+        var answered = new List<(Worktree Worktree, PullRequestsByBranch Found)>();
+        for (var i = 0; i < byRepository.Count; i++)
         {
-            GitHubProblem = lookup.Problem;
-            return;
+            if (lookups[i].Found is { } found) answered.AddRange(byRepository[i].Select(w => (w, found)));
+            else problem ??= lookups[i].Problem;
         }
-        _gitHubAnsweredAt = DateTime.Now;
-        GitHubProblem = null;
+        if (answered.Count > 0) _gitHubAnsweredAt = DateTime.Now;
+        GitHubProblem = problem;
 
         // A finished request counts only while the worktree holds nothing it did not: the branch
         // may have gone on to more work, or been reused under the same name. Asked of git rather
         // than judged by "is the branch in main", which a squash merge never makes true and a
         // branch just made from main always does.
-        var pullRequests = await Task.WhenAll(targets.Select(async worktree =>
-            found.Open.GetValueOrDefault(worktree.Branch) is { } open ? open
-            : found.Finished.GetValueOrDefault(worktree.Branch) is { } finished
-              && await GitService.HasNothingBeyondAsync(worktree.Path, finished.HeadSha, ct) ? finished
+        var pullRequests = await Task.WhenAll(answered.Select(async a =>
+            a.Found.Open.GetValueOrDefault(a.Worktree.Branch) is { } open ? open
+            : a.Found.Finished.GetValueOrDefault(a.Worktree.Branch) is { } finished
+              && await GitService.HasNothingBeyondAsync(a.Worktree.Path, finished.HeadSha, ct) ? finished
             : null));
         if (ct.IsCancellationRequested) return;
 
-        for (var i = 0; i < targets.Count; i++)
-            targets[i].PullRequest = pullRequests[i];
+        for (var i = 0; i < answered.Count; i++)
+            answered[i].Worktree.PullRequest = pullRequests[i];
     }
 
     /// <summary>
@@ -2306,7 +2429,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private void Window_Drop(object sender, DragEventArgs e)
     {
         IsDragOver = false;
-        if (DroppedFolder(e) is { } folder) _ = SetRepoAsync(folder);
+        if (DroppedFolder(e) is { } folder) _ = AddRepositoryAsync(folder);
     }
 
     private static string? DroppedFolder(DragEventArgs e)
@@ -2436,7 +2559,9 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             await Task.Delay(every);
             await UpdateOpenStateAsync();
 
-            var row = Worktrees.FirstOrDefault(w => string.Equals(w.Name, name, StringComparison.OrdinalIgnoreCase));
+            // By path: two repositories can each have a worktree of the same name.
+            var row = Worktrees.FirstOrDefault(w => string.Equals(w.Path, folder, StringComparison.OrdinalIgnoreCase))
+                ?? Worktrees.FirstOrDefault(w => string.Equals(w.Name, name, StringComparison.OrdinalIgnoreCase));
             if (row is null || isOpen(row)) return;
         }
     }

@@ -2,7 +2,9 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Data;
+using System.Windows.Input;
 using System.Windows.Interop;
+using System.Windows.Media;
 using System.Windows.Threading;
 using Microsoft.Win32;
 
@@ -177,7 +179,177 @@ public partial class OptionsWindow : Window
     private void Packed_Checked(object sender, RoutedEventArgs e) => _owner.AlignColumns = false;
     private void Columns_Checked(object sender, RoutedEventArgs e) => _owner.AlignColumns = true;
 
-    private void Browse_Click(object sender, RoutedEventArgs e) => _owner.BrowseForRepository(this);
+    // ---- Repositories -------------------------------------------------------
+    //
+    // Put in order by dragging. The repository moves through the list as the pointer passes
+    // the others, so where it will land is where it already is, and the main window lists the
+    // worktrees again once, when it is let go, rather than at every step of the way.
+
+    /// <summary>Where the button went down on a repository, until it moves far enough to be a drag.</summary>
+    private Point? _pressedAt;
+    private RepositoryEntry? _pressed;
+
+    /// <summary>The order the list had when a drag began, to tell whether it changed.</summary>
+    private RepositoryEntry[]? _orderBeforeDrag;
+
+    /// <summary>The repository a point in the list is over, and its row.</summary>
+    private RepositoryEntry? RepositoryAt(DependencyObject? source)
+        => ItemsControl.ContainerFromElement(RepoList, source) is ListBoxItem { DataContext: RepositoryEntry entry } ? entry : null;
+
+    private static bool IsInButton(DependencyObject? source)
+    {
+        for (var at = source; at is not null and not ListBoxItem; at = VisualTreeHelper.GetParent(at))
+            if (at is ButtonBase) return true;
+        return false;
+    }
+
+    private void RepoList_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        var source = e.OriginalSource as DependencyObject;
+        // The remove button is pressed, not dragged.
+        _pressed = IsInButton(source) ? null : RepositoryAt(source);
+        _pressedAt = _pressed is null ? null : e.GetPosition(RepoList);
+    }
+
+    private void RepoList_PreviewMouseMove(object sender, MouseEventArgs e)
+    {
+        if (_pressed is not { } dragged || _pressedAt is not { } start) return;
+        if (e.LeftButton != MouseButtonState.Pressed)
+        {
+            _pressed = null;
+            return;
+        }
+
+        var moved = e.GetPosition(RepoList) - start;
+        if (Math.Abs(moved.Y) < SystemParameters.MinimumVerticalDragDistance &&
+            Math.Abs(moved.X) < SystemParameters.MinimumHorizontalDragDistance) return;
+
+        _pressed = null;
+        _pressedAt = null;
+        RepoList.SelectedItem = dragged;
+        _orderBeforeDrag = [.. _owner.Repositories];
+        try
+        {
+            // Returns once it is let go, wherever that is.
+            DragDrop.DoDragDrop(RepoList, new DataObject(typeof(RepositoryEntry), dragged), DragDropEffects.Move);
+        }
+        finally
+        {
+            var changed = !_orderBeforeDrag.SequenceEqual(_owner.Repositories);
+            _orderBeforeDrag = null;
+            if (changed) _owner.RepositoriesReordered();
+            Select(dragged);
+        }
+    }
+
+    private void RepoList_DragOver(object sender, DragEventArgs e)
+    {
+        e.Handled = true;
+
+        // A folder from Explorer, to add.
+        if (e.Data.GetDataPresent(DataFormats.FileDrop))
+        {
+            e.Effects = DragDropEffects.Link;
+            return;
+        }
+        if (e.Data.GetData(typeof(RepositoryEntry)) is not RepositoryEntry dragged)
+        {
+            e.Effects = DragDropEffects.None;
+            return;
+        }
+        e.Effects = DragDropEffects.Move;
+
+        // Near the top or the bottom of a list longer than its box, it scrolls on.
+        if (FindScroller(RepoList) is { } scroller)
+        {
+            var y = e.GetPosition(RepoList).Y;
+            if (y < 14) scroller.LineUp();
+            else if (y > RepoList.ActualHeight - 14) scroller.LineDown();
+        }
+
+        // Below the last one is the end of the list.
+        var target = RepositoryAt(e.OriginalSource as DependencyObject);
+        var to = target is not null ? _owner.Repositories.IndexOf(target) : _owner.Repositories.Count - 1;
+        if (target is null && e.GetPosition(RepoList).Y < 8) to = 0;
+        _owner.MoveRepositoryTo(dragged, to);
+    }
+
+    private async void RepoList_Drop(object sender, DragEventArgs e)
+    {
+        e.Handled = true;
+        // A repository dragged within the list is already where it was let go.
+        if (e.Data.GetData(DataFormats.FileDrop) is not string[] { Length: > 0 } paths) return;
+        foreach (var path in paths)
+        {
+            var folder = System.IO.Directory.Exists(path) ? path : System.IO.Path.GetDirectoryName(path);
+            if (folder is not null) Select(await _owner.AddRepositoryAsync(folder));
+        }
+    }
+
+    /// <summary>Alt+Up and Alt+Down move the selected repository, for the keyboard.</summary>
+    private void RepoList_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (Keyboard.Modifiers != ModifierKeys.Alt || e.SystemKey is not (Key.Up or Key.Down)) return;
+        if (RepoList.SelectedItem is not RepositoryEntry selected) return;
+        e.Handled = true;
+
+        var to = _owner.Repositories.IndexOf(selected) + (e.SystemKey == Key.Up ? -1 : 1);
+        if (to < 0 || to >= _owner.Repositories.Count) return;
+        _owner.MoveRepositoryTo(selected, to);
+        _owner.RepositoriesReordered();
+        Select(selected);
+        // Keeps the keyboard on the row it moved with.
+        (RepoList.ItemContainerGenerator.ContainerFromItem(selected) as ListBoxItem)?.Focus();
+    }
+
+    private static ScrollViewer? FindScroller(DependencyObject parent)
+    {
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is ScrollViewer scroller) return scroller;
+            if (FindScroller(child) is { } found) return found;
+        }
+        return null;
+    }
+
+    /// <summary>Selects a repository and brings it into view, as the one just added or moved.</summary>
+    private void Select(RepositoryEntry? repository)
+    {
+        if (repository is null || _closed) return;
+        RepoList.SelectedItem = repository;
+        RepoList.ScrollIntoView(repository);
+    }
+
+    private void RemoveRepository_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is RepositoryEntry repository) _owner.RemoveRepository(repository);
+    }
+
+    private async void Browse_Click(object sender, RoutedEventArgs e)
+        => Select(await _owner.BrowseForRepositoryAsync(this));
+
+    /// <summary>
+    /// Adds the repository at the typed path. A path that fails leaves the message under the
+    /// box and the text as typed, to be corrected; one that works empties the box and is
+    /// selected in the list.
+    /// </summary>
+    private async void Add_Click(object sender, RoutedEventArgs e)
+    {
+        AddButton.IsEnabled = false;
+        try
+        {
+            if (await _owner.AddRepositoryAsync(PathBox.Text) is { } added)
+            {
+                PathBox.Clear();
+                Select(added);
+            }
+        }
+        finally
+        {
+            AddButton.IsEnabled = true;
+        }
+    }
 
     /// <summary>
     /// A button that opens a program, ticked or unticked. Ticking one whose program is not on
@@ -227,23 +399,5 @@ public partial class OptionsWindow : Window
 
         tool.Choose(dialog.FileName);
         return true;
-    }
-
-    /// <summary>
-    /// Opens the repository at the typed path. A path that fails leaves the message under the
-    /// box and the text as typed, to be corrected; one that works shows up in the box as the
-    /// main window has it, which is how a link that was followed would show.
-    /// </summary>
-    private async void Open_Click(object sender, RoutedEventArgs e)
-    {
-        OpenButton.IsEnabled = false;
-        try
-        {
-            await _owner.OpenRepositoryAsync(PathBox.Text);
-        }
-        finally
-        {
-            OpenButton.IsEnabled = true;
-        }
     }
 }
