@@ -63,6 +63,106 @@ public static class GitService
         }
     }
 
+    /// <summary>
+    /// Frees a worktree: detaches it from its branch at the commit it is on, so that branch can
+    /// be checked out in another worktree. No file changes and nothing is lost - the branch and
+    /// its commits stay as they were, and checking the branch out again takes it back.
+    /// </summary>
+    /// <remarks>
+    /// Refused while anything is uncommitted: those changes would stay in the folder and go
+    /// along into whatever is started in it next. <see cref="ListUncommittedAsync"/> says what
+    /// they are, and <see cref="DiscardAsync"/> clears them first when the user chooses to.
+    /// Not cancellable once started, so a refresh can never end it partway.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">Something is uncommitted, or git refused.</exception>
+    public static async Task DetachAsync(string worktreePath)
+    {
+        var left = await ListUncommittedAsync(worktreePath).ConfigureAwait(false);
+        if (left.Count > 0)
+            throw new InvalidOperationException(
+                $"Still uncommitted here: {string.Join(", ", left.Take(5).Select(p => p.Path))}{(left.Count > 5 ? $" and {left.Count - 5} more" : "")}.");
+        await RunGitAsync(worktreePath, "switch --detach --quiet", CancellationToken.None).ConfigureAwait(false);
+    }
+
+    /// <summary>Every path in the worktree that differs from HEAD, untracked ones included.</summary>
+    public static async Task<IReadOnlyList<UncommittedPath>> ListUncommittedAsync(string worktreePath)
+        => ParseUncommitted(await RunGitAsync(worktreePath, "status --porcelain=v2 -z", CancellationToken.None).ConfigureAwait(false));
+
+    /// <summary>
+    /// Parses `git status --porcelain=v2 -z`: NUL-separated, so no path is quoted, and a rename
+    /// is followed by the path it came from as an entry of its own.
+    /// </summary>
+    public static IReadOnlyList<UncommittedPath> ParseUncommitted(string porcelainZ)
+    {
+        var result = new List<UncommittedPath>();
+        var entries = porcelainZ.Split('\0');
+        for (var i = 0; i < entries.Length; i++)
+        {
+            var e = entries[i];
+            if (e.Length < 2) continue;
+            switch (e[0])
+            {
+                case '1':
+                {
+                    // 1 XY sub mH mI mW hH hI path
+                    var f = e.Split(' ', 9);
+                    if (f.Length < 9) continue;
+                    result.Add(new(f[8], ChangeOf(f[1], f[2]), true));
+                    break;
+                }
+                case '2':
+                {
+                    // 2 XY sub mH mI mW hH hI Xscore path, then NUL and the original path
+                    var f = e.Split(' ', 10);
+                    if (f.Length < 10) continue;
+                    var from = i + 1 < entries.Length ? entries[++i] : null;
+                    result.Add(new(f[9], f[2].StartsWith('S') ? "submodule" : f[8].StartsWith('C') ? "copied" : "renamed", true, from));
+                    break;
+                }
+                case 'u':
+                {
+                    // u XY sub m1 m2 m3 mW h1 h2 h3 path
+                    var f = e.Split(' ', 11);
+                    if (f.Length < 11) continue;
+                    result.Add(new(f[10], "conflict", true));
+                    break;
+                }
+                case '?':
+                    result.Add(new(e[2..], "untracked", false));
+                    break;
+            }
+        }
+        return result;
+    }
+
+    private static string ChangeOf(string xy, string sub) =>
+        sub.StartsWith('S') ? "submodule" :
+        xy[0] == 'A' ? "added" :
+        xy.Contains('D') ? "deleted" :
+        "modified";
+
+    /// <summary>
+    /// Throws away the given uncommitted paths, and only those: tracked ones go back to what HEAD
+    /// has, and untracked ones go to the Recycle Bin, so a file git never had can still be had back.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">git refused, or a file could not be moved.</exception>
+    public static async Task DiscardAsync(string worktreePath, IReadOnlyList<UncommittedPath> paths)
+    {
+        var tracked = paths.Where(p => p.IsTracked)
+            .SelectMany(p => p.OriginalPath is { } from ? new[] { p.Path, from } : [p.Path])
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        if (tracked.Count > 0)
+            // The paths on stdin, so however many there are, none of them limits the command line.
+            await RunGitAsync(worktreePath, "restore --source=HEAD --staged --worktree --pathspec-from-file=- --pathspec-file-nul",
+                CancellationToken.None, stdin: string.Join('\0', tracked)).ConfigureAwait(false);
+
+        var untracked = paths.Where(p => !p.IsTracked)
+            .Select(p => Path.Combine(worktreePath, p.Path.TrimEnd('/').Replace('/', Path.DirectorySeparatorChar)))
+            .ToList();
+        if (untracked.Count > 0) RecycleBin.Send(untracked);
+    }
+
     public static bool IsCommitId(string text) =>
         text.Length is 40 or 64 && text.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
 
@@ -196,11 +296,15 @@ public static class GitService
     /// <summary>Whether an exit code is worth one more try: the program never ran at all.</summary>
     internal static bool ShouldRetry(int exitCode, int attempt) => exitCode == DidNotStart && attempt == 0;
 
-    private static async Task<string> RunGitAsync(string workingDir, string args, CancellationToken ct)
+    /// <param name="stdin">
+    /// Written to git's standard input, which is then closed. Only for pathspecs read from it, so
+    /// with it every pathspec is taken literally: a file named with * or : is that file alone.
+    /// </param>
+    private static async Task<string> RunGitAsync(string workingDir, string args, CancellationToken ct, string? stdin = null)
     {
         for (var attempt = 0; ; attempt++)
         {
-            var (exitCode, stdout, stderr) = await RunGitOnceAsync(workingDir, args, ct).ConfigureAwait(false);
+            var (exitCode, stdout, stderr) = await RunGitOnceAsync(workingDir, args, ct, stdin).ConfigureAwait(false);
             if (ShouldRetry(exitCode, attempt))
             {
                 // A moment for whatever ran Windows short to pass.
@@ -213,7 +317,7 @@ public static class GitService
         }
     }
 
-    private static async Task<(int ExitCode, string Stdout, string Stderr)> RunGitOnceAsync(string workingDir, string args, CancellationToken ct)
+    private static async Task<(int ExitCode, string Stdout, string Stderr)> RunGitOnceAsync(string workingDir, string args, CancellationToken ct, string? stdin)
     {
         // Process.Start fails the same way for a missing folder as for a missing git, and
         // that would send someone off to reinstall git over a folder that was deleted.
@@ -227,21 +331,25 @@ public static class GitService
             WorkingDirectory = workingDir,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            RedirectStandardInput = stdin is not null,
             UseShellExecute = false,
             CreateNoWindow = true,
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8,
+            // No byte-order mark: git would take it as part of the first path.
+            StandardInputEncoding = stdin is null ? null : new UTF8Encoding(false),
         };
         // The variables as Windows has them now, and git found on the PATH among them.
         FreshEnvironment.ApplyTo(psi);
         // Make git print paths without quoting/escaping non-ASCII characters.
         psi.Environment["LC_ALL"] = "C.UTF-8";
-        // Only look, never write. git status takes index.lock to save the index it refreshes on
+        // Reads never write. git status takes index.lock to save the index it refreshes on
         // the way, and a status ended partway - a refresh overtaken by the next one ends its git
         // at once - left that lock behind, and the worktree refusing every git command after it
         // until the file was deleted by hand. This is what the switch is for: tools that read a
         // repository in the background while the user works in it.
         psi.Environment["GIT_OPTIONAL_LOCKS"] = "0";
+        if (stdin is not null) psi.Environment["GIT_LITERAL_PATHSPECS"] = "1";
 
         Process proc;
         try
@@ -259,6 +367,11 @@ public static class GitService
         {
             var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
             var stderrTask = proc.StandardError.ReadToEndAsync(ct);
+            if (stdin is not null)
+            {
+                await proc.StandardInput.WriteAsync(stdin).ConfigureAwait(false);
+                proc.StandardInput.Close();
+            }
             await proc.WaitForExitAsync(ct).ConfigureAwait(false);
             var stdout = await stdoutTask.ConfigureAwait(false);
             var stderr = await stderrTask.ConfigureAwait(false);
@@ -273,6 +386,13 @@ public static class GitService
 /// <param name="Behind">Commits the upstream has that the branch does not.</param>
 /// <param name="Upstream">The upstream branch, e.g. "origin/main"; null when there is none.</param>
 public readonly record struct WorktreeStatus(int Changes, int Ahead, int Behind, string? Upstream = null);
+
+/// <summary>One path that keeps a worktree from being freed.</summary>
+/// <param name="Path">As git gives it: from the worktree's root, with forward slashes; a folder ends in one.</param>
+/// <param name="Change">In a word: modified, added, deleted, renamed, copied, conflict, submodule or untracked.</param>
+/// <param name="IsTracked">Git has it, so discarding restores it; untracked ones are moved to the Recycle Bin.</param>
+/// <param name="OriginalPath">For a rename or copy, the path it came from.</param>
+public sealed record UncommittedPath(string Path, string Change, bool IsTracked, string? OriginalPath = null);
 
 /// <summary>git could not be started at all, so nothing about the repository is known.</summary>
 public sealed class GitNotFoundException(Exception inner)

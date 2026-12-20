@@ -123,8 +123,27 @@ public sealed class Worktree : INotifyPropertyChanged
             Raise(nameof(HasStatus));
             Raise(nameof(HasNotes));
             Raise(nameof(MergedTooltip));
+            Raise(nameof(IsFree));
+            Raise(nameof(FreeTooltip));
         }
     }
+
+    /// <summary>
+    /// The worktree holds no branch and nothing uncommitted: it was freed (detached) once the
+    /// work in it was done, and can start something new. Not known until its status has been
+    /// read, so a detached worktree with files open - a rebase stopped on a conflict, say - is
+    /// never called free.
+    /// </summary>
+    public bool IsFree => IsDetached && !IsBare && Status is { Changes: 0 };
+
+    /// <summary>On a branch, so it can be freed: detached, to let that branch be checked out elsewhere.</summary>
+    public bool CanFree => !IsDetached && !IsBare && Branch.Length > 0;
+
+    /// <summary>What the "free" tag means, in words.</summary>
+    public string FreeTooltip => IsFree
+        ? $"No branch is checked out here, and nothing is uncommitted: it sits at {ShortHead}.\n" +
+          "Free to start something new: check out or create a branch in it."
+        : "";
 
     /// <summary>Something in this worktree differs from HEAD.</summary>
     public bool IsDirty => Status is { Changes: > 0 };
@@ -150,8 +169,8 @@ public sealed class Worktree : INotifyPropertyChanged
     }
     public bool HasStatus => StatusSummary.Length > 0;
 
-    /// <summary>Anything to show beside the branch: the counts, or the merged tag.</summary>
-    public bool HasNotes => HasStatus || IsMerged;
+    /// <summary>Anything to show beside the branch: the counts, the merged tag or the free one.</summary>
+    public bool HasNotes => HasStatus || IsMerged || IsFree;
 
     /// <summary>
     /// What the counts beside the branch actually mean, in words, naming the upstream they

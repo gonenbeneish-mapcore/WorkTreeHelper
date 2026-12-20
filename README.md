@@ -42,6 +42,17 @@ Any of them can be turned off in **Options**. **Right-click a row** for the same
 their buttons are showing or not, plus **Copy path** and **Copy branch name**. Hovering a row
 shows its full path, and hovering the counts says what they mean in words.
 
+**Free one you are done with.** Git lets a branch be checked out in only one worktree at a time,
+so a finished worktree still holding its branch — or `main` — keeps every other one from having
+it. **Detach branch** on the row's right-click menu detaches it from its branch at the
+commit it is on (`git switch --detach`): no files change, and the branch and its commits stay as
+they were. The row then wears an accent **free** tag, dimmed, ready for whatever comes next —
+check out or create a branch in it as usual. Anything uncommitted would come along into the next
+piece of work, so if there is some it lists it first, path by path, and offers **Discard and
+free**: changed files go back to what was last committed, and untracked ones go to the Recycle
+Bin. **Cancel** leaves everything as it was. Any detached worktree with nothing uncommitted shows
+as free, however it got that way.
+
 ## Where it lives
 
 Options asks where you want it: the **taskbar** or the **system tray**. One or the other —

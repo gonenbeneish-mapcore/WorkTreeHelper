@@ -252,6 +252,79 @@ public class NothingBeyondTests
         }
     }
 
+    [Fact]
+    public async Task Freeing_detaches_the_worktree_so_its_branch_can_be_checked_out_elsewhere()
+    {
+        var repo = Path.Combine(Path.GetTempPath(), "WorktreeHelper.Tests." + Guid.NewGuid().ToString("N"));
+        var other = repo + ".other";
+        Directory.CreateDirectory(repo);
+        try
+        {
+            if (Git(repo, "init -q -b main") is null || Git(repo, "config user.email test@example.invalid") is null ||
+                Git(repo, "config user.name test") is null) return; // no git here: nothing to show
+            File.WriteAllText(Path.Combine(repo, "a.txt"), "one");
+            Git(repo, "add a.txt"); Git(repo, "commit -q -m one");
+            var head = Git(repo, "rev-parse HEAD")!.Trim();
+            Assert.NotNull(Git(repo, $"worktree add -q -b feature \"{other}\""));
+
+            // Something uncommitted: refused, and still on its branch.
+            File.WriteAllText(Path.Combine(other, "a.txt"), "changed");
+            await Assert.ThrowsAsync<InvalidOperationException>(() => GitService.DetachAsync(other));
+            Assert.Equal("feature", Git(other, "branch --show-current")!.Trim());
+
+            // Discarding what was listed, and only that, lets it go.
+            File.WriteAllText(Path.Combine(repo, "b.txt"), "new in main");
+            Git(repo, "add b.txt"); Git(repo, "commit -q -m two");
+            Git(other, "merge -q main");
+            File.Delete(Path.Combine(other, "b.txt"));
+            File.WriteAllText(Path.Combine(other, "c.txt"), "added");
+            Git(other, "add c.txt");
+            var listed = await GitService.ListUncommittedAsync(other);
+            Assert.Equal(["a.txt:modified", "b.txt:deleted", "c.txt:added"],
+                listed.Select(p => $"{p.Path}:{p.Change}").Order());
+            await GitService.DiscardAsync(other, listed);
+            Assert.Empty(await GitService.ListUncommittedAsync(other));
+            Assert.Equal("one", File.ReadAllText(Path.Combine(other, "a.txt")));
+            Assert.False(File.Exists(Path.Combine(other, "c.txt")));
+            head = Git(other, "rev-parse HEAD")!.Trim();
+
+            // Clean: detached at the same commit, and the branch is free to check out in the main one.
+            await GitService.DetachAsync(other);
+            Assert.Equal("", Git(other, "branch --show-current")!.Trim());
+            Assert.Equal(head, Git(other, "rev-parse HEAD")!.Trim());
+            Assert.NotNull(Git(repo, "switch -q feature"));
+        }
+        finally
+        {
+            Git(repo, $"worktree remove --force \"{other}\"");
+            try { Directory.Delete(other, recursive: true); } catch { }
+            try { Directory.Delete(repo, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Reads_every_kind_of_uncommitted_path()
+    {
+        const string z =
+            "1 .M N... 100644 100644 100644 aaaa aaaa dir/a file.txt\0" +
+            "1 .D N... 100644 100644 000000 bbbb bbbb b.txt\0" +
+            "1 A. N... 000000 100644 100644 0000 cccc new.txt\0" +
+            "2 R. N... 100644 100644 100644 dddd dddd R100 d.txt\0c.txt\0" +
+            "1 .M SC.. 160000 160000 160000 eeee eeee sub\0" +
+            "u UU N... 100644 100644 100644 100644 ffff gggg hhhh both.txt\0" +
+            "? ud/\0" +
+            "? untracked.txt\0";
+        var list = GitService.ParseUncommitted(z);
+
+        Assert.Equal(
+            ["dir/a file.txt:modified", "b.txt:deleted", "new.txt:added", "d.txt:renamed", "sub:submodule",
+             "both.txt:conflict", "ud/:untracked", "untracked.txt:untracked"],
+            list.Select(p => $"{p.Path}:{p.Change}"));
+        Assert.Equal("c.txt", list[3].OriginalPath);
+        Assert.All(list.Take(6), p => Assert.True(p.IsTracked));
+        Assert.All(list.Skip(6), p => Assert.False(p.IsTracked));
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("HEAD")]

@@ -185,3 +185,43 @@ public class FinishedPullRequestTests
         => Assert.Contains("can be reused or removed",
             new Worktree { Path = @"C:\repo", Branch = "feature/x", PullRequest = Merged(), Status = new WorktreeStatus(0, 0, 0) }.MergedTooltip);
 }
+
+public class FreeTests
+{
+    private static Worktree Detached(WorktreeStatus? status) =>
+        new() { Path = @"C:\repo", Head = "abcdef0123456789", IsDetached = true, Status = status };
+
+    [Fact]
+    public void A_detached_worktree_with_nothing_uncommitted_is_free()
+    {
+        var wt = Detached(new WorktreeStatus(0, 0, 0));
+        Assert.True(wt.IsFree);
+        Assert.True(wt.HasNotes);
+        Assert.False(wt.CanFree);
+        Assert.Contains("abcdef0", wt.FreeTooltip);
+    }
+
+    [Fact]
+    public void Files_open_in_it_keep_it_from_being_free()
+        => Assert.False(Detached(new WorktreeStatus(2, 0, 0)).IsFree);
+
+    [Fact]
+    public void Not_free_until_its_status_is_known()
+        => Assert.False(Detached(null).IsFree);
+
+    [Fact]
+    public void A_worktree_on_a_branch_is_not_free_but_can_be_freed()
+    {
+        var wt = new Worktree { Path = @"C:\repo", Branch = "feature/x", Status = new WorktreeStatus(0, 0, 0) };
+        Assert.False(wt.IsFree);
+        Assert.True(wt.CanFree);
+    }
+
+    [Fact]
+    public void A_bare_repository_is_neither()
+    {
+        var wt = new Worktree { Path = @"C:\repo", IsBare = true, IsDetached = true, Status = new WorktreeStatus(0, 0, 0) };
+        Assert.False(wt.IsFree);
+        Assert.False(wt.CanFree);
+    }
+}

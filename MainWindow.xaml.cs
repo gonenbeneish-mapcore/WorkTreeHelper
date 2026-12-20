@@ -286,6 +286,9 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     /// <summary>Reports a failure: short in the title bar, in full in the bar under the list.</summary>
     private void Fail(string message) => Fail(message, message);
 
+    /// <summary>The error bar's close button: the failure has been read, so the bar and the title bar's line about it go.</summary>
+    private void ErrorClose_Click(object sender, RoutedEventArgs e) => Rest(_restingStatus);
+
     /// <summary>A failure whose full account is longer than the title bar's line.</summary>
     private void Fail(string status, string detail)
     {
@@ -1817,7 +1820,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             {
                 Header = wt.DisplayBranch.Length > 0 ? $"{wt.Name}  —  {wt.DisplayBranch}" : wt.Name,
                 // Right-aligned and muted, which is exactly where the drift belongs.
-                InputGestureText = wt.StatusSummary,
+                InputGestureText = wt.IsFree ? "free" : wt.StatusSummary,
                 ToolTip = wt.Path,
                 Tag = wt,
             };
@@ -2598,6 +2601,37 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     }
     private void MenuCopyPath_Click(object sender, RoutedEventArgs e) => WithWorktree(sender, wt => Copy(wt.Path, "path"));
     private void MenuCopyBranch_Click(object sender, RoutedEventArgs e) => WithWorktree(sender, wt => Copy(wt.Branch.Length > 0 ? wt.Branch : wt.ShortHead, "branch"));
+
+    /// <summary>
+    /// Done with a worktree: detaches it from its branch, so that branch can be checked out in
+    /// another one and this folder shows as free. With anything uncommitted in it, it lists what
+    /// first, and frees it only if the user chooses to discard all of that.
+    /// </summary>
+    private void MenuFree_Click(object sender, RoutedEventArgs e) => WithWorktree(sender, async wt =>
+    {
+        if (!wt.CanFree) return;
+        var branch = wt.Branch;
+        try
+        {
+            // Read now rather than taken from the row, whose count may be a refresh old.
+            var uncommitted = await GitService.ListUncommittedAsync(wt.Path);
+            if (uncommitted.Count > 0)
+            {
+                if (new FreeWorktreeWindow(this, wt, uncommitted).ShowDialog() != true) return;
+                Report($"Discarding {uncommitted.Count} path{(uncommitted.Count == 1 ? "" : "s")} in {wt.Name}…");
+                // Only what was shown: anything changed since stays, and stops the freeing below.
+                await GitService.DiscardAsync(wt.Path, uncommitted);
+            }
+            Report($"Freeing {wt.Name}…");
+            await GitService.DetachAsync(wt.Path);
+        }
+        catch (Exception ex)
+        {
+            Fail($"Could not free {wt.Name}", $"Could not free {wt.Name}: {ex.Message}");
+            return;
+        }
+        await RefreshAsync($"Freed {wt.Name}: {branch} can be checked out elsewhere");
+    });
 
     private static void WithWorktree(object sender, Action<Worktree> action)
     {
