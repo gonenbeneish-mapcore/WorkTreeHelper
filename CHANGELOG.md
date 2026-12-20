@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.13.0
+
+- **Free a worktree you are done with**: right-click it to detach it from its branch; it shows as free.
+
 ## v1.12.0
 
 - **Several repositories**: add them in Options and drag them into order.
